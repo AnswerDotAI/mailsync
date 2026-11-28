@@ -7,7 +7,7 @@ name = "mailsync"
 dynamic = ["version"]
 description = "A searchable local mirror of Gmail"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [{name = "Jeremy Howard", email = "github@jhoward.fastmail.fm"}]
 classifiers = [
@@ -37,6 +37,7 @@ dev = [
 
 [project.urls]
 Homepage = "https://github.com/AnswerDotAI/mailsync"
+Documentation = "https://AnswerDotAI.github.io/mailsync/"
 
 [tool.setuptools.dynamic]
 version = { attr = "mailsync.__version__" }
