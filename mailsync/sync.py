@@ -235,8 +235,12 @@ class GmailMirror:
     def close(self) -> None: self.store.close()
 
 
-async def sync_once(cfg, progress=None, progress_seconds: int = 10) -> tuple[int, int]:
-    "Connect to Gmail, run one full or incremental sync pass, close the store, and return `(updated, removed)`."
+async def sync_once(
+    cfg,                        # Loaded `mailsync.core.settings` config
+    progress = None,            # Optional `progress(done, total)` callback invoked during batch fetches
+    progress_seconds: int = 10, # Interval in seconds between `progress` callbacks (`0` disables periodic updates)
+) -> tuple[int, int]:           # `(updated_count, removed_count)`
+    "Connect to Gmail, run one full or incremental sync pass, and close the store."
     mirror = GmailMirror(cfg, progress=progress, progress_seconds=progress_seconds)
     try:
         await mirror.connect()
@@ -244,7 +248,11 @@ async def sync_once(cfg, progress=None, progress_seconds: int = 10) -> tuple[int
     finally: mirror.close()
 
 
-async def follow(cfg, progress=None, progress_seconds: int = 10) -> None:
+async def follow(
+    cfg,                        # Loaded `mailsync.core.settings` config
+    progress = None,            # Optional `progress(done, total)` callback invoked during batch fetches
+    progress_seconds: int = 10, # Interval in seconds between `progress` callbacks (`0` disables periodic updates)
+) -> None:
     "Connect to Gmail and continuously sync every `cfg.poll_seconds` until cancelled."
     mirror = GmailMirror(cfg, progress=progress, progress_seconds=progress_seconds)
     try:

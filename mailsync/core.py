@@ -78,10 +78,19 @@ def parse_email(raw: bytes) -> dict:
 
 """## Configuration and paths"""
 
-def config_dir() -> Path: return xdg_config_home()/'mailsync'
-def cache_dir() -> Path: return xdg_cache_home()/'mailsync'
+def config_dir() -> Path:
+    "Return the XDG config directory (`$XDG_CONFIG_HOME/mailsync`)."
+    return xdg_config_home()/'mailsync'
+
+def cache_dir() -> Path:
+    "Return the XDG cache directory (`$XDG_CACHE_HOME/mailsync`)."
+    return xdg_cache_home()/'mailsync'
+
 def _account_slug(account: str) -> str: return quote(account.casefold(), safe='@._+-')
-def db_path(account: str) -> Path: return cache_dir()/f'{_account_slug(account)}.sqlite3'
+
+def db_path(account: str) -> Path:
+    "Return the SQLite database path for `account` under `cache_dir()`."
+    return cache_dir()/f'{_account_slug(account)}.sqlite3'
 
 
 def settings(
@@ -134,7 +143,7 @@ create virtual table if not exists message_fts using fts5(
 
 
 class Store:
-    "SQLite + FTS5 local mail mirror with `0600` permissions and context-manager lifecycle."
+    "SQLite + FTS5 local mail mirror with `0600` permissions (parent dirs `0700`) and context-manager lifecycle."
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser()
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -169,7 +178,7 @@ class Store:
         return deleted
 
     def labels(self, labels: list[dict]) -> None:
-        "Upsert the Gmail label catalog and prune labels no longer returned by Gmail."
+        "Upsert the Gmail label catalog (`id`, `name`, optional `type` dicts) and prune labels no longer returned by Gmail."
         self.db.executemany('insert into labels values (?,?,?) on conflict(id) do update set name=excluded.name,type=excluded.type',
             ((x['id'], x['name'], x.get('type')) for x in labels))
         ids = [x['id'] for x in labels]
@@ -177,8 +186,10 @@ class Store:
             slots = ','.join('?' for _ in ids)
             self.db.execute(f'delete from labels where id not in ({slots})', ids)
 
-    def put(self, message: dict) -> None:
-        "Insert or replace a Gmail message dict (with raw `bytes` in `raw`), its labels, decoded headers, and FTS5 search row."
+    def put(self,
+        message: dict, # Gmail API message dict containing `id`, `threadId`, `historyId`, `internalDate`, and raw `bytes` in `raw`
+    ) -> None:
+        "Insert or replace a message, its labels, decoded headers, and FTS5 search row."
         parsed = parse_email(message['raw'])
         vals = (message['id'], message['threadId'], int(message['historyId']), int(message['internalDate']), message.get('sizeEstimate'),
             message.get('snippet'), parsed['subject'], parsed['sender'], parsed['recipients'], parsed['cc'], parsed['message_id'], parsed['body'], message['raw'])
