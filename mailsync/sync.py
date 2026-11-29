@@ -37,18 +37,10 @@ def _resolve_labels(names, labels):
     return {x if x in ids else by_name[x.casefold()] for x in names}
 
 
-"""## Selection and history helpers
+"""## Selection and history helpers"""
 
-Pure filtering and History API parsing helpers used during sync.
-"""
-
-
-def selected(
-    label_ids,    # Iterable of canonical Gmail label IDs on a message
-    include: set, # Required label IDs (empty set matches all)
-    exclude: set, # Excluded label IDs (wins over `include`)
-) -> bool:        # `True` when the message passes the label filter
-    """Return whether canonical Gmail `label_ids` match `include` and avoid `exclude`.
+def selected(label_ids, include: set, exclude: set) -> bool:
+    """Return whether canonical Gmail `label_ids` match `include` (empty matches all) and avoid `exclude` (wins over `include`).
 
     ```{python}
     assert selected(['INBOX', 'work'], {'work'}, {'SPAM'}) and not selected(['work', 'SPAM'], {'work'}, {'SPAM'})
@@ -58,21 +50,14 @@ def selected(
     return (not include or bool(label_ids & include)) and not bool(label_ids & exclude)
 
 
-def keep(
-    msg: dict,        # Gmail message dict with `labelIds` and optional `internalDate`
-    include: set,     # Required canonical label IDs
-    exclude: set,     # Excluded canonical label IDs
-    floor: int = None,# Optional inclusive `internalDate` millisecond floor
-) -> bool:            # `True` when `msg` belongs in the mirror
-    "Return whether a fetched Gmail message passes both `floor` and label selection."
+def keep(msg: dict, include: set, exclude: set, floor: int = None) -> bool:
+    "Return whether a fetched Gmail message passes epoch-ms `floor` and label selection."
     if floor is not None and int(msg['internalDate']) < floor: return False
     return selected(msg.get('labelIds', []), include, exclude)
 
 
-def changes(
-    history: list[dict], # Gmail `users.history.list` event records
-) -> tuple[set[str], set[str], set[str]]: # `(all_changed_ids, added_ids, deleted_ids)`
-    """Extract `(all_changed, added, deleted)` message ID sets from Gmail history records.
+def changes(history: list[dict]) -> tuple[set[str], set[str], set[str]]:
+    """Extract `(all_changed, added, deleted)` message ID sets from Gmail `users.history.list` records.
 
     ```{python}
     assert changes([{'messagesAdded': [{'message': {'id': 'a'}}]}, {'messagesDeleted': [{'message': {'id': 'b'}}]}]) == ({'a', 'b'}, {'a'}, {'b'})
@@ -117,11 +102,8 @@ class GmailMirror:
         exclude = _resolve_labels(self.cfg.exclude_labels, labels)
         return labels,include,exclude
 
-    async def messages(self,
-        ids,                 # Iterable of Gmail message IDs to fetch
-        format: str = 'raw', # Gmail message format (`'raw'` decodes base64url bytes; `'minimal'` fetches labels only)
-    ):
-        "Fetch `ids` from Gmail in chunks of `batch_size`, yielding each batch list; 404 and `FAILED_PRECONDITION` entries are skipped."
+    async def messages(self, ids, format: str = 'raw'):
+        "Fetch `ids` from Gmail in chunks of `batch_size` (`'raw'` decodes base64url bytes; `'minimal'` fetches labels only), skipping 404 and `FAILED_PRECONDITION` entries."
         ids = list(ids)
         done,reported = 0,-1
         def emit():
@@ -158,10 +140,8 @@ class GmailMirror:
                 with suppress(asyncio.CancelledError): await reporter
                 emit()
 
-    async def listed_ids(self,
-        floor: int, # Epoch-millisecond floor converted to a Gmail `after:` query
-    ) -> set[str]:  # Matching Gmail message IDs including spam and trash
-        "List all Gmail message IDs on or after `floor`."
+    async def listed_ids(self, floor: int) -> set[str]:
+        "List all Gmail message IDs (including spam and trash) on or after epoch-ms `floor`."
         after = max(0, int(floor)//1000-1)
         ids = set()
         async for page in self.gmail.users.messages.list.pages(user_id='me', q=f'after:{after}', include_spam_trash=True,
@@ -252,17 +232,11 @@ class GmailMirror:
         try: return await self.incremental()
         except HistoryExpired: return await self.reconcile_catchup()
 
-    def close(self) -> None:
-        "Close the underlying `Store`."
-        self.store.close()
+    def close(self) -> None: self.store.close()
 
 
-async def sync_once(
-    cfg,                        # Loaded `mailsync.core.settings` config
-    progress = None,            # Optional `progress(done, total)` callback invoked during batch fetches
-    progress_seconds: int = 10, # Interval in seconds between `progress` callbacks (`0` disables periodic updates)
-) -> tuple[int, int]:           # `(updated_count, removed_count)`
-    "Connect to Gmail, run one full or incremental sync pass, and close the store."
+async def sync_once(cfg, progress=None, progress_seconds: int = 10) -> tuple[int, int]:
+    "Connect to Gmail, run one full or incremental sync pass, close the store, and return `(updated, removed)`."
     mirror = GmailMirror(cfg, progress=progress, progress_seconds=progress_seconds)
     try:
         await mirror.connect()
@@ -270,11 +244,7 @@ async def sync_once(
     finally: mirror.close()
 
 
-async def follow(
-    cfg,                        # Loaded `mailsync.core.settings` config
-    progress = None,            # Optional `progress(done, total)` callback invoked during batch fetches
-    progress_seconds: int = 10, # Interval in seconds between `progress` callbacks
-) -> None:
+async def follow(cfg, progress=None, progress_seconds: int = 10) -> None:
     "Connect to Gmail and continuously sync every `cfg.poll_seconds` until cancelled."
     mirror = GmailMirror(cfg, progress=progress, progress_seconds=progress_seconds)
     try:
