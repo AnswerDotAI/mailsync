@@ -1,3 +1,20 @@
+"""SQLite FTS5 mail store, RFC 822 message parser, and XDG configuration helpers for `mailsync`.
+
+`Store` maintains a WAL-mode SQLite database (`0600`) with full-text search over subjects, participants, and decoded plain-text or HTML-stripped bodies (`parse_email`). `settings` reads or initializes `$XDG_CONFIG_HOME/mailsync/config.ini` (raising `FileNotFoundError` when unconfigured and no `account` is passed, or `ValueError` on mismatched account or invalid numeric settings).
+
+```{python}
+from email.message import EmailMessage
+
+msg = EmailMessage()
+msg["Subject"], msg["From"] = "Hello", "alice@example.com"
+msg.set_content("Plain body")
+parsed = parse_email(msg.as_bytes())
+assert parsed["subject"] == "Hello" and parsed["body"].strip() == "Plain body"
+```
+"""
+# - order: 1
+# - title: Local store and config
+
 from email import policy
 from email.parser import BytesParser
 from html.parser import HTMLParser
@@ -7,6 +24,8 @@ from urllib.parse import quote
 from fastcore.xdg import Config, xdg_cache_home, xdg_config_home
 
 import apsw, json, os
+
+__all__ = ['parse_email', 'config_dir', 'cache_dir', 'db_path', 'settings', 'Store']
 
 
 class _HTMLText(HTMLParser):
@@ -42,8 +61,10 @@ def _part_text(part):
     return ([text],[]) if typ == 'text/plain' else ([],[text])
 
 
-def parse_email(raw:bytes) -> dict:
-    "Parse searchable fields and all decoded headers from an RFC 822 message"
+def parse_email(
+    raw: bytes, # Raw RFC 822 message bytes
+) -> dict:      # Dict with `subject`, `sender`, `recipients`, `cc`, `message_id`, `body`, and `headers`
+    "Parse searchable text fields (preferring `text/plain` over stripped `text/html`, skipping attachments) and all headers from an RFC 822 message."
     msg = BytesParser(policy=policy.default).parsebytes(raw)
     plain,html = _part_text(msg)
     if plain: body = '\n'.join(plain)
@@ -57,14 +78,38 @@ def parse_email(raw:bytes) -> dict:
         message_id=vals('Message-ID'), body=body, headers=headers)
 
 
-def config_dir(): return xdg_config_home()/'mailsync'
-def cache_dir(): return xdg_cache_home()/'mailsync'
-def account_slug(account): return quote(account.casefold(), safe='@._+-')
-def db_path(account): return cache_dir()/f'{account_slug(account)}.sqlite3'
+"""## Configuration and paths"""
 
 
-def settings(account=None, token_path=None, initial_lookback_days=365, include_labels=None, exclude_labels=None, poll_seconds=60):
-    "Load settings, creating them from `account` when run for the first time"
+def config_dir() -> Path:
+    "Return the XDG config directory (`$XDG_CONFIG_HOME/mailsync`)."
+    return xdg_config_home()/'mailsync'
+
+
+def cache_dir() -> Path:
+    "Return the XDG cache directory (`$XDG_CACHE_HOME/mailsync`)."
+    return xdg_cache_home()/'mailsync'
+
+
+def _account_slug(account: str) -> str: return quote(account.casefold(), safe='@._+-')
+
+
+def db_path(
+    account: str, # Gmail address
+) -> Path:        # Path to the account's SQLite mirror file under `cache_dir()`
+    "Return the SQLite database path for `account`."
+    return cache_dir()/f'{_account_slug(account)}.sqlite3'
+
+
+def settings(
+    account: str = None,              # Gmail address; required on first run to initialize `config.ini`
+    token_path: str | Path = None,    # Optional OAuth authorized-user JSON path
+    initial_lookback_days: int = 365, # Initial lookback window in days on first sync
+    include_labels: list[str] = None, # Optional Gmail label names or IDs to mirror
+    exclude_labels: list[str] = None, # Optional Gmail label names or IDs to exclude
+    poll_seconds: int = 60,           # Polling interval in seconds for `follow`
+) -> Config:                          # Loaded `fastcore.xdg.Config` object
+    "Load `mailsync` settings from `config.ini`, creating the file from `account` on first run."
     path = config_dir()
     cfg_file = path/'config.ini'
     if not cfg_file.exists():
@@ -106,7 +151,10 @@ create virtual table if not exists message_fts using fts5(
 
 
 class Store:
-    def __init__(self, path):
+    "SQLite + FTS5 local mail mirror with `0600` permissions and context-manager lifecycle."
+    def __init__(self,
+        path: str | Path, # Destination SQLite database file path (parent dirs created `0700`)
+    ):
         self.path = Path(path).expanduser()
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = apsw.Connection(str(self.path))
@@ -114,20 +162,36 @@ class Store:
         list(self.db.execute(SCHEMA))
         os.chmod(self.path, 0o600)
 
-    def close(self): self.db.close()
+    def close(self) -> None:
+        "Close the underlying SQLite connection."
+        self.db.close()
 
-    def state(self, key, default=None):
+    def state(self,
+        key: str,     # Sync state key (e.g. `'history_id'`, `'sync_floor'`, `'selection'`)
+        default=None, # Value returned when `key` is absent
+    ):
+        "Read a string value from the `state` key-value table."
         row = self.db.execute('select value from state where key=?', (key,)).fetchone()
         return row[0] if row else default
 
-    def set_state(self, key, value):
+    def set_state(self,
+        key: str, # Sync state key to write
+        value,    # Value stored as `str(value)`
+    ) -> None:
+        "Upsert a key-value entry in the `state` table."
         self.db.execute('insert into state values (?,?) on conflict(key) do update set value=excluded.value', (key,str(value)))
 
-    def ids(self, floor=None):
+    def ids(self,
+        floor: int = None, # Optional inclusive `internal_date` millisecond floor
+    ) -> set[str]:         # Cached Gmail message IDs
+        "Return all cached message IDs, or only those dated on or after `floor`."
         sql,args = ('select id from messages', ()) if floor is None else ('select id from messages where internal_date>=?', (floor,))
         return {r[0] for r in self.db.execute(sql, args)}
 
-    def delete(self, ids):
+    def delete(self,
+        ids, # Iterable of Gmail message IDs to remove
+    ) -> int: # Count of message rows actually deleted
+        "Delete messages and their FTS5 entries by ID."
         deleted = 0
         for mid in ids:
             self.db.execute('delete from message_fts where message_id=?', (mid,))
@@ -135,7 +199,10 @@ class Store:
             deleted += self.db.changes()
         return deleted
 
-    def labels(self, labels):
+    def labels(self,
+        labels: list[dict], # Gmail label dicts (`id`, `name`, optional `type`)
+    ) -> None:
+        "Upsert the Gmail label catalog and prune labels no longer returned by Gmail."
         self.db.executemany('insert into labels values (?,?,?) on conflict(id) do update set name=excluded.name,type=excluded.type',
             ((x['id'], x['name'], x.get('type')) for x in labels))
         ids = [x['id'] for x in labels]
@@ -143,7 +210,10 @@ class Store:
             slots = ','.join('?' for _ in ids)
             self.db.execute(f'delete from labels where id not in ({slots})', ids)
 
-    def put(self, message):
+    def put(self,
+        message: dict, # Gmail API message dict containing `id`, `threadId`, `historyId`, `internalDate`, and raw `bytes` in `raw`
+    ) -> None:
+        "Insert or replace a message, its labels, decoded headers, and FTS5 search row."
         parsed = parse_email(message['raw'])
         vals = (message['id'], message['threadId'], int(message['historyId']), int(message['internalDate']), message.get('sizeEstimate'),
             message.get('snippet'), parsed['subject'], parsed['sender'], parsed['recipients'], parsed['cc'], parsed['message_id'], parsed['body'], message['raw'])
@@ -159,12 +229,20 @@ class Store:
         self.db.execute('insert into message_fts values (?,?,?,?,?,?)',
             (message['id'], parsed['subject'], parsed['sender'], parsed['recipients'], parsed['cc'], parsed['body']))
 
-    def put_labels(self, mid, label_ids):
-        "Update only a cached message's canonical Gmail labels"
+    def put_labels(self,
+        mid: str,            # Gmail message ID
+        label_ids: list[str],# Canonical Gmail label IDs currently on the message
+    ) -> None:
+        "Replace only a cached message's canonical Gmail label rows."
         self.db.execute('delete from message_labels where message_id=?', (mid,))
         self.db.executemany('insert into message_labels values (?,?)', ((mid, x) for x in label_ids))
 
-    def search(self, query, label=None, limit=20):
+    def search(self,
+        query: str,        # SQLite FTS5 match expression
+        label: str = None, # Optional exact Gmail label name filter
+        limit: int = 20,   # Maximum number of matching rows to return
+    ) -> list[tuple]:      # `(id, internal_date, sender, subject, labels_csv, snippet)` tuples ranked by FTS5 relevance
+        "Search the local FTS5 index, optionally restricted to messages carrying `label`."
         label_sql = 'and exists (select 1 from message_labels ml join labels l on l.id=ml.label_id where ml.message_id=m.id and l.name=?)' if label else ''
         args = [query]
         if label: args.append(label)
@@ -175,7 +253,10 @@ class Store:
             from message_fts join messages m on m.id=message_fts.message_id
             where message_fts match ? {label_sql} order by rank limit ?''', args))
 
-    def backup(self, path):
+    def backup(self,
+        path: str | Path, # Destination SQLite path for the consistent snapshot (`0600`)
+    ) -> Path:            # Expanded destination `Path`
+        "Write a consistent standalone SQLite backup of the mirror database."
         path = Path(path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         dest = apsw.Connection(str(path))

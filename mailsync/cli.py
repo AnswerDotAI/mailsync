@@ -1,3 +1,18 @@
+"""Command-line entrypoints for syncing, searching, inspecting, and backing up a local Gmail mirror.
+
+```bash
+mailsync --account you@example.com
+mailsync --follow
+mailsync-search "invoice" --label Finance
+mailsync-status
+mailsync-backup
+```
+"""
+# - order: 3
+# - title: CLI commands
+
+__all__ = ['main', 'search', 'status', 'backup']
+
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
