@@ -39,7 +39,7 @@ dev = [
 Homepage = "https://github.com/AnswerDotAI/mailsync"
 Documentation = "https://AnswerDotAI.github.io/mailsync/"
 
-[project.entry-points.nbdev]
+[project.entry-points.fastship]
 mailsync = "mailsync._modidx:d"
 [tool.setuptools.dynamic]
 version = { attr = "mailsync.__version__" }
