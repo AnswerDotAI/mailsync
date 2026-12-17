@@ -1,3 +1,4 @@
+import stat
 from email.message import EmailMessage
 
 from mailsync.core import Store, parse_email
@@ -45,6 +46,13 @@ def test_store_replaces_derived_state(tmp_path):
         store.put(record)
         assert not store.search('alpha')
         assert store.search('beta')[0][3] == 'after'
+        bak = tmp_path/'bak.sqlite3'
+        bak.write_bytes(b'pub')
+        bak.chmod(0o644)
+        old_ino = bak.stat().st_ino
+        store.backup(bak)
+        assert bak.stat().st_ino != old_ino and stat.S_IMODE(bak.stat().st_mode) == 0o600
+        with Store(bak) as b: assert b.search('beta')[0][0] == '1'
         store.put_labels('1', [])
         assert store.ids() == {'1'}
         assert store.delete({'missing'}) == 0

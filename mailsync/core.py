@@ -1,6 +1,6 @@
 """SQLite FTS5 mail store, RFC 822 message parser, and XDG configuration helpers for `mailsync`.
 
-`Store` maintains a WAL-mode SQLite database (`0600`) with full-text search over subjects, participants, and decoded plain-text or HTML-stripped bodies (`parse_email`). `settings` reads or initializes `$XDG_CONFIG_HOME/mailsync/config.ini` (raising `FileNotFoundError` when unconfigured and no `account` is passed, or `ValueError` on mismatched account or invalid numeric settings).
+`Store` maintains a WAL-mode SQLite database with private permissions (`fastcore.xtras.private_mode`) and full-text search over subjects, participants, and decoded plain-text or HTML-stripped bodies (`parse_email`). `settings` reads or initializes `$XDG_CONFIG_HOME/mailsync/config.ini` (raising `FileNotFoundError` when unconfigured and no `account` is passed, or `ValueError` on mismatched account or invalid numeric settings).
 
 ```{python}
 from email.message import EmailMessage
@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastcore.xdg import Config, xdg_cache_home, xdg_config_home
+from fastcore.xtras import mkdir_private, private_mode
 
 import apsw, json, os
 
@@ -142,15 +143,20 @@ create virtual table if not exists message_fts using fts5(
 '''
 
 
+def _open_private_db(path: Path, excl: bool = False) -> apsw.Connection:
+    mkdir_private(path.parent)
+    flags = os.O_CREAT | os.O_RDWR | (os.O_EXCL if excl else 0)
+    os.close(os.open(path, flags, private_mode(path.parent)))
+    return apsw.Connection(str(path))
+
+
 class Store:
-    "SQLite + FTS5 local mail mirror with `0600` permissions (parent dirs `0700`) and context-manager lifecycle."
+    "SQLite + FTS5 local mail mirror with private permissions (`fastcore.xtras.private_mode`) and context-manager lifecycle."
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser()
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.db = apsw.Connection(str(self.path))
+        self.db = _open_private_db(self.path)
         self.db.set_busy_timeout(5000)
         list(self.db.execute(SCHEMA))
-        os.chmod(self.path, 0o600)
 
     def close(self) -> None: self.db.close()
 
@@ -223,13 +229,20 @@ class Store:
             where message_fts match ? {label_sql} order by rank limit ?''', args))
 
     def backup(self, path: str | Path) -> Path:
-        "Write a consistent standalone `0600` SQLite backup of the mirror database."
+        "Write a consistent standalone private SQLite backup of the mirror database."
         path = Path(path).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        dest = apsw.Connection(str(path))
-        with dest.backup('main', self.db, 'main') as backup: backup.step()
-        dest.close()
-        os.chmod(path, 0o600)
+        tmp = path.parent/f'.{path.name}.{os.urandom(8).hex()}.tmp'
+        dest = None
+        try:
+            dest = _open_private_db(tmp, excl=True)
+            with dest.backup('main', self.db, 'main') as backup: backup.step()
+            dest,d = None,dest
+            d.close()
+            os.replace(tmp, path)
+        except BaseException:
+            if dest is not None: dest.close()
+            tmp.unlink(missing_ok=True)
+            raise
         return path
 
     def __enter__(self): return self
