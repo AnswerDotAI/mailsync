@@ -4,7 +4,6 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mailsync"
-dynamic = ["version"]
 description = "A searchable local mirror of Gmail"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -21,6 +20,7 @@ dependencies = [
   "fasttransport>=0.0.2",
   "fastgws>=0.2.8",
 ]
+version = "0.1.2"
 
 [project.scripts]
 mailsync = "mailsync.cli:main"
@@ -41,8 +41,5 @@ Documentation = "https://AnswerDotAI.github.io/mailsync/"
 
 [project.entry-points.fastship]
 mailsync = "mailsync._modidx:d"
-[tool.setuptools.dynamic]
-version = { attr = "mailsync.__version__" }
-
 [tool.setuptools.packages.find]
 include = ["mailsync"]
