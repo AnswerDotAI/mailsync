@@ -75,6 +75,22 @@ def changes(history: list[dict]) -> tuple[set[str], set[str], set[str]]:
     return ids,added,deleted
 
 
+def _fetch_ids(current, local, managed, added):
+    "New IDs need bodies. Of IDs already cached, refresh only those inside the sync floor."
+    raw = (current-local) | managed.intersection(added)
+    return raw, (current & managed)-raw
+
+
+def _message(value, format):
+    if isinstance(value, APIError):
+        if value.status_code==404 or value.error_type=='FAILED_PRECONDITION': return None  # gone or lacks RFC 822 form
+        raise value
+    if format=='raw':
+        raw = value.get('raw', '')
+        value['raw'] = urlsafe_b64decode(raw + '='*(-len(raw)%4))
+    return value
+
+
 class GmailMirror:
     "Stateful async Gmail client + `Store` coordinator for reconciliation and incremental history sync."
     def __init__(self,
@@ -83,6 +99,7 @@ class GmailMirror:
         progress = None,            # Optional `progress(done, total)` callback
         progress_seconds: int = 10, # Seconds between progress updates (`0` disables periodic timer)
     ):
+        if batch_size < 1: raise ValueError('batch_size must be positive')
         if progress_seconds < 0: raise ValueError('progress_seconds must be non-negative')
         self.cfg,self.batch_size,self.progress,self.progress_seconds = cfg,batch_size,progress,progress_seconds
         self.store = Store(db_path(cfg.account))
@@ -115,24 +132,16 @@ class GmailMirror:
             while True:
                 await asyncio.sleep(self.progress_seconds)
                 emit()
-        reporter = asyncio.create_task(report()) if ids and self.progress and self.progress_seconds else None
-        if reporter: emit()
+        timed = ids and self.progress and self.progress_seconds
+        if timed: emit()
+        reporter = asyncio.create_task(report()) if timed else None
         fields = 'id,threadId,labelIds,snippet,historyId,internalDate,sizeEstimate,raw' if format == 'raw' else 'id,labelIds'
         try:
             for i in range(0, len(ids), self.batch_size):
-                mids = ids[i:i+self.batch_size]
-                calls = [dict(user_id='me', id=mid, format=format, fields=fields) for mid in mids]
+                calls = [dict(user_id='me', id=mid, format=format, fields=fields) for mid in ids[i:i+self.batch_size]]
                 values = await self.gmail.users.messages.get.batch(calls, chunk=self.batch_size, return_exceptions=True, n_retries=8)
-                batch = []
-                for value in values:
-                    if isinstance(value, APIError):
-                        if value.status_code == 404 or value.error_type == 'FAILED_PRECONDITION': continue  # gone, or has no RFC 822 form (chats)
-                        raise value
-                    if format == 'raw':
-                        raw = value.get('raw', '')
-                        value['raw'] = urlsafe_b64decode(raw + '='*(-len(raw)%4))
-                    batch.append(value)
-                done += len(mids)
+                batch = [msg for v in values if (msg := _message(v, format)) is not None]
+                done += len(calls)
                 yield batch
         finally:
             if reporter:
@@ -150,45 +159,43 @@ class GmailMirror:
         return ids
 
     async def _store(self, ids, format, include, exclude, floor=None):
-        "Fetch `ids` in `format` and write each batch as it arrives; returns (ids Gmail returned, ids kept)"
-        seen,kept = set(),set()
+        kept = set()
         async for batch in self.messages(ids, format):
             with self.store.db:
                 for msg in batch:
-                    seen.add(msg['id'])
                     if not keep(msg, include, exclude, floor): continue
                     kept.add(msg['id'])
                     if format == 'raw': self.store.put(msg)
                     else: self.store.put_labels(msg['id'], msg.get('labelIds', []))
-        return seen,kept
+        return kept
 
-    async def reconcile(self) -> tuple[int, int]:
-        "List all Gmail messages on or after `sync_floor`, fetch missing raw bodies and refresh labels, and prune removed IDs."
-        profile = await self.gmail.users.get_profile(user_id='me')
-        highwater = profile['historyId']
+    async def _apply(self, highwater, floor, current, changed=None, added=()):
         labels,include,exclude = await self.labels()
-        floor = self.store.state('sync_floor')
-        if floor is None:
-            floor = int((datetime.now(timezone.utc) - timedelta(days=self.cfg.initial_lookback_days)).timestamp()*1000)
-        floor = int(floor)
-        listed,local,managed = await self.listed_ids(floor),self.store.ids(),self.store.ids(floor)
-        candidates = listed - (local-managed)
-        _,raw_kept = await self._store(candidates-local, 'raw', include, exclude, floor)
-        _,min_kept = await self._store(candidates&managed, 'minimal', include, exclude)
-        removed = managed - (raw_kept|min_kept)
+        managed = self.store.ids(floor)
+        raw,minimal = _fetch_ids(current, self.store.ids(), managed, added)
+        kept = await self._store(raw, 'raw', include, exclude, floor)
+        kept |= await self._store(minimal, 'minimal', include, exclude)
+        if changed is not None: managed &= changed
         with self.store.db:
             self.store.labels(labels)
-            n_removed = self.store.delete(removed)
-            self.store.set_state('sync_floor', floor)
+            n_removed = self.store.delete(managed-kept)
+            if changed is None: self.store.set_state('sync_floor', floor)
             self.store.set_state('history_id', highwater)
             self.store.set_state('selection', _fingerprint(self.cfg))
-        return len(raw_kept)+len(min_kept),n_removed
+        return len(kept),n_removed
+
+    async def reconcile(self) -> tuple[int, int]:
+        "List Gmail IDs on or after the sync floor, fetch missing bodies and refresh cached labels."
+        profile = await self.gmail.users.get_profile(user_id='me')
+        floor = self.store.state('sync_floor')
+        if floor is None: floor = (datetime.now(timezone.utc) - timedelta(days=self.cfg.initial_lookback_days)).timestamp()*1000
+        floor = int(floor)
+        return await self._apply(profile['historyId'], floor, await self.listed_ids(floor))
 
     async def incremental(self) -> tuple[int, int]:
         "Apply Gmail History API deltas since the stored `history_id`, raising `HistoryExpired` on HTTP 404."
         start = self.store.state('history_id')
         if start is None: return await self.reconcile()
-        labels,include,exclude = await self.labels()
         changed,added,deleted,highwater = set(),set(),set(),start
         try:
             fields = ('history(messages/id,messagesAdded/message/id,messagesDeleted/message/id,'
@@ -203,21 +210,7 @@ class GmailMirror:
             if e.status_code == 404: raise HistoryExpired from e
             raise
         floor = int(self.store.state('sync_floor'))
-        local,managed = self.store.ids(),self.store.ids(floor)
-        deleted_only = deleted-added
-        current = (changed-deleted_only) - (local-managed)
-        raw_ids = (added&current) | (current-local)
-        minimal_ids = (current&managed) - raw_ids
-        raw_seen,raw_kept = await self._store(raw_ids, 'raw', include, exclude, floor)
-        min_seen,min_kept = await self._store(minimal_ids, 'minimal', include, exclude)
-        missing = ((raw_ids-raw_seen) | (minimal_ids-min_seen)) & managed
-        removed = (deleted_only&managed) | missing | ((raw_seen&managed)-raw_kept) | (min_seen-min_kept)
-        with self.store.db:
-            self.store.labels(labels)
-            n_removed = self.store.delete(removed)
-            self.store.set_state('history_id', highwater)
-            self.store.set_state('selection', _fingerprint(self.cfg))
-        return len(raw_kept)+len(min_kept),n_removed
+        return await self._apply(highwater, floor, changed-(deleted-added), changed, added)
 
     async def reconcile_catchup(self) -> tuple[int, int]:
         "Reconcile the managed set, then replay incremental changes since its captured high-water mark."
