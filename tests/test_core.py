@@ -2,7 +2,7 @@ import stat
 from email.message import EmailMessage
 
 from mailsync.core import Store, parse_email
-from mailsync.sync import changes, keep, selected
+from mailsync.sync import changes, keep, selected, _fetch_ids
 
 
 def test_parse_email_prefers_plain_and_skips_attachment():
@@ -28,6 +28,10 @@ def test_mirror_state_logic():
     assert keep(dict(internalDate='5', labelIds=['work']), {'work'}, set(), floor=5)
     assert not keep(dict(internalDate='4', labelIds=['work']), {'work'}, set(), floor=5)
     assert keep(dict(labelIds=['work']), {'work'}, set())
+    local, managed = {'old','kept','gone','new_again'}, {'kept','gone','new_again'}
+    touched = {'old','kept','gone','new_again','new'}
+    raw, minimal = _fetch_ids(touched-{'gone'}, local, managed, {'old','new_again'})
+    assert raw == {'new','new_again'} and minimal == {'kept'}
 
 
 def test_store_replaces_derived_state(tmp_path):
