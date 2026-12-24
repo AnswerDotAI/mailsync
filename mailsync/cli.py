@@ -36,15 +36,17 @@ def main(
     progress_seconds:int=10, # Seconds between fetch progress updates; 0 disables them
     follow:bool=False, # Keep polling Gmail?
 ):
-    "Mirror Gmail into a local searchable SQLite database"
+    """Mirror Gmail into a local searchable SQLite database.
+
+    Token, lookback, label and polling options apply only when creating config.ini. To change the token, labels or polling interval later, edit config.ini.
+    """
     cfg = settings(Account, token_path, initial_lookback_days, include_label, exclude_label, poll_seconds)
-    progress = lambda done,total: print(f'Fetching messages: {done}/{total}')
+    def progress(done,total): print(f'Fetching messages: {done}/{total}')
     try:
-        if follow: asyncio.run(follow_sync(cfg, progress, progress_seconds))
-        else:
-            changed,removed = asyncio.run(sync_once(cfg, progress, progress_seconds))
-            print(f'Synced {cfg.account}: {changed} updated, {removed} removed')
-            print(db_path(cfg.account))
+        if follow: return asyncio.run(follow_sync(cfg, progress, progress_seconds))
+        changed,removed = asyncio.run(sync_once(cfg, progress, progress_seconds))
+        print(f'Synced {cfg.account}: {changed} updated, {removed} removed')
+        print(db_path(cfg.account))
     except KeyboardInterrupt: pass
 
 
