@@ -46,26 +46,21 @@ class _HTMLText(HTMLParser):
         if not self.hidden: self.text.append(data)
 
 
-def _part_text(part):
-    if part.get_content_disposition() == 'attachment' or part.get_filename(): return [],[]
+def _part_text(part, bodies):
+    if part.is_attachment() or part.get_filename(): return
     if part.is_multipart():
-        plain,html = [],[]
-        for child in part.iter_parts():
-            p,h = _part_text(child)
-            plain.extend(p)
-            html.extend(h)
-        return plain,html
-    typ = part.get_content_type()
-    if typ not in ('text/plain', 'text/html'): return [],[]
-    try: text = part.get_content()
-    except (LookupError, UnicodeError): text = part.get_payload(decode=True).decode('utf-8', 'replace')
-    return ([text],[]) if typ == 'text/plain' else ([],[text])
+        for child in part.iter_parts(): _part_text(child, bodies)
+    elif (typ := part.get_content_type()) in bodies:
+        try: text = part.get_content()
+        except (LookupError, UnicodeError): text = part.get_payload(decode=True).decode('utf-8', 'replace')
+        bodies[typ].append(text)
 
 
 def parse_email(raw: bytes) -> dict:
     "Parse searchable text fields (`subject`, `sender`, `recipients`, `cc`, `message_id`, `body`, `headers`, preferring `text/plain` over stripped `text/html` and skipping attachments) from RFC 822 bytes."
     msg = BytesParser(policy=policy.default).parsebytes(raw)
-    plain,html = _part_text(msg)
+    plain,html = [],[]
+    _part_text(msg, {'text/plain': plain, 'text/html': html})
     if plain: body = '\n'.join(plain)
     else:
         parser = _HTMLText()
