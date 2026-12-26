@@ -7,7 +7,7 @@
 First create a Gmail token with [gclientid](https://github.com/AnswerDotAI/gclientid):
 
 ```bash
-gclientid-auth you@example.com --preset gmail
+gclientid --authorize you@example.com --preset gmail
 ```
 
 Then initialize and sync the mirror:
