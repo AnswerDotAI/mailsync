@@ -20,7 +20,7 @@ dependencies = [
   "fasttransport>=0.0.2",
   "fastgws>=0.2.8",
 ]
-version = "0.1.3"
+version = "0.1.4"
 
 [project.scripts]
 mailsync = "mailsync.cli:main"
