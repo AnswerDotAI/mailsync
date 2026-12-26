@@ -43,6 +43,9 @@ def test_store_replaces_derived_state(tmp_path):
         store.labels([dict(id='INBOX', name='Inbox', type='system')])
         store.put(record)
         assert store.ids(1) == {'1'} and not store.ids(2)
+        assert store._sync_ids(1, None) == ({'1'}, {'1'})
+        assert store._sync_ids(1, set()) == (set(), set())
+        assert store._sync_ids(2, {'1','missing'}) == ({'1'}, set())
         assert store.search('alpha')[0][0] == '1'
         msg.replace_header('Subject', 'after')
         msg.set_content('beta')
