@@ -5,7 +5,7 @@
 # - order: 2
 # - title: Gmail sync engine
 
-from base64 import urlsafe_b64decode
+from fastcore.utils import b64url_decode, chunked
 from datetime import datetime, timedelta, timezone
 
 from fastgws import GMail
@@ -85,9 +85,7 @@ def _message(value, format):
     if isinstance(value, APIError):
         if value.status_code==404 or value.error_type=='FAILED_PRECONDITION': return None  # gone or lacks RFC 822 form
         raise value
-    if format=='raw':
-        raw = value.get('raw', '')
-        value['raw'] = urlsafe_b64decode(raw + '='*(-len(raw)%4))
+    if format=='raw': value['raw'] = b64url_decode(value.get('raw', ''))
     return value
 
 
@@ -137,8 +135,8 @@ class GmailMirror:
         reporter = asyncio.create_task(report()) if timed else None
         fields = 'id,threadId,labelIds,snippet,historyId,internalDate,sizeEstimate,raw' if format == 'raw' else 'id,labelIds'
         try:
-            for i in range(0, len(ids), self.batch_size):
-                calls = [dict(user_id='me', id=mid, format=format, fields=fields) for mid in ids[i:i+self.batch_size]]
+            for group in chunked(ids, self.batch_size):
+                calls = [dict(user_id='me', id=mid, format=format, fields=fields) for mid in group]
                 values = await self.gmail.users.messages.get.batch(calls, chunk=self.batch_size, return_exceptions=True, n_retries=8)
                 batch = [msg for v in values if (msg := _message(v, format)) is not None]
                 done += len(calls)
@@ -171,11 +169,10 @@ class GmailMirror:
 
     async def _apply(self, highwater, floor, current, changed=None, added=()):
         labels,include,exclude = await self.labels()
-        managed = self.store.ids(floor)
-        raw,minimal = _fetch_ids(current, self.store.ids(), managed, added)
+        local,managed = self.store._sync_ids(floor, changed)
+        raw,minimal = _fetch_ids(current, local, managed, added)
         kept = await self._store(raw, 'raw', include, exclude, floor)
         kept |= await self._store(minimal, 'minimal', include, exclude)
-        if changed is not None: managed &= changed
         with self.store.db:
             self.store.labels(labels)
             n_removed = self.store.delete(managed-kept)

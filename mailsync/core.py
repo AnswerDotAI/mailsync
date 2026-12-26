@@ -169,6 +169,14 @@ class Store:
         sql,args = ('select id from messages', ()) if floor is None else ('select id from messages where internal_date>=?', (floor,))
         return {r[0] for r in self.db.execute(sql, args)}
 
+    def _sync_ids(self, floor, changed):
+        "Cached IDs and the subset at or above the sync floor. A history delta touches only changed IDs."
+        sql = 'select id, internal_date>=? from messages'
+        if changed is None: rows = self.db.execute(sql, (floor,))
+        else: rows = self.db.executemany(sql+' where id=?', ((floor,mid) for mid in changed))
+        cached = dict(rows)
+        return cached.keys(), {mid for mid,managed in cached.items() if managed}
+
     def delete(self, ids) -> int:
         "Delete messages and their FTS5 entries by ID, returning the deleted row count."
         deleted = 0
