@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.1.3
+
+### New Features
+
+- Check only changed Gmail IDs during incremental sync ([#4](https://github.com/AnswerDotAI/mailsync/pull/4)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.1.2
 
 ### Bug Fixes
