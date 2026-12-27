@@ -15,6 +15,7 @@ assert parsed["subject"] == "Hello" and parsed["body"].strip() == "Plain body"
 # - order: 1
 # - title: Local store and config
 
+from contextlib import closing
 from email import policy
 from email.parser import BytesParser
 from html.parser import HTMLParser
@@ -22,7 +23,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastcore.xdg import Config, xdg_cache_home, xdg_config_home
-from fastcore.xtras import mkdir_private, private_mode
+from fastcore.xtras import atomic_save, mkdir_private, private_mode
 
 import apsw, json, os
 
@@ -138,10 +139,9 @@ create virtual table if not exists message_fts using fts5(
 '''
 
 
-def _open_private_db(path: Path, excl: bool = False) -> apsw.Connection:
+def _open_private_db(path: Path) -> apsw.Connection:
     mkdir_private(path.parent)
-    flags = os.O_CREAT | os.O_RDWR | (os.O_EXCL if excl else 0)
-    os.close(os.open(path, flags, private_mode(path.parent)))
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR, private_mode(path.parent)))
     return apsw.Connection(str(path))
 
 
@@ -234,18 +234,8 @@ class Store:
     def backup(self, path: str | Path) -> Path:
         "Write a consistent standalone private SQLite backup of the mirror database."
         path = Path(path).expanduser()
-        tmp = path.parent/f'.{path.name}.{os.urandom(8).hex()}.tmp'
-        dest = None
-        try:
-            dest = _open_private_db(tmp, excl=True)
+        with atomic_save(path, private=True) as f, closing(apsw.Connection(f.name)) as dest:
             with dest.backup('main', self.db, 'main') as backup: backup.step()
-            dest,d = None,dest
-            d.close()
-            os.replace(tmp, path)
-        except BaseException:
-            if dest is not None: dest.close()
-            tmp.unlink(missing_ok=True)
-            raise
         return path
 
     def __enter__(self): return self
