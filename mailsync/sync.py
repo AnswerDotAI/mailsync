@@ -8,7 +8,7 @@
 from fastcore.utils import b64url_decode, chunked
 from datetime import datetime, timedelta, timezone
 
-from fastgws import GMail
+from fastgws import GWSApi
 from fastgws.auth import oauth_creds
 from fasttransport.errors import APIError
 
@@ -106,12 +106,12 @@ class GmailMirror:
         "Load OAuth credentials and initialize `self.gmail`."
         token_path = self.cfg.get('token_path')
         creds = await oauth_creds(token_path=token_path) if token_path else await oauth_creds(account=self.cfg.account)
-        self.gmail = GMail(creds=creds)
+        self.gmail = GWSApi('gmail', version='v1', creds=creds, defaults={'userId':'me'})
         return self
 
     async def labels(self) -> tuple[list[dict], set[str], set[str]]:
         "Fetch Gmail labels and resolve configured include/exclude names into canonical label ID sets."
-        response = await self.gmail.users.labels.list(user_id='me', fields='labels(id,name,type)')
+        response = await self.gmail.users.labels.list(fields='labels(id,name,type)')
         labels = list(response.get('labels', []))
         include = _resolve_labels(self.cfg.include_labels, labels)
         exclude = _resolve_labels(self.cfg.exclude_labels, labels)
@@ -136,7 +136,7 @@ class GmailMirror:
         fields = 'id,threadId,labelIds,snippet,historyId,internalDate,sizeEstimate,raw' if format == 'raw' else 'id,labelIds'
         try:
             for group in chunked(ids, self.batch_size):
-                calls = [dict(user_id='me', id=mid, format=format, fields=fields) for mid in group]
+                calls = [dict(id=mid, format=format, fields=fields) for mid in group]
                 values = await self.gmail.users.messages.get.batch(calls, chunk=self.batch_size, return_exceptions=True, n_retries=8)
                 batch = [msg for v in values if (msg := _message(v, format)) is not None]
                 done += len(calls)
@@ -151,7 +151,7 @@ class GmailMirror:
         "List all Gmail message IDs (including spam and trash) on or after epoch-ms `floor`."
         after = max(0, int(floor)//1000-1)
         ids = set()
-        async for page in self.gmail.users.messages.list.pages(user_id='me', q=f'after:{after}', include_spam_trash=True,
+        async for page in self.gmail.users.messages.list.pages(q=f'after:{after}', include_spam_trash=True,
                 max_results=500, fields='messages(id),nextPageToken'):
             ids.update(x['id'] for x in page.get('messages', []))
         return ids
@@ -183,7 +183,7 @@ class GmailMirror:
 
     async def reconcile(self) -> tuple[int, int]:
         "List Gmail IDs on or after the sync floor, fetch missing bodies and refresh cached labels."
-        profile = await self.gmail.users.get_profile(user_id='me')
+        profile = await self.gmail.users.get_profile()
         floor = self.store.state('sync_floor')
         if floor is None: floor = (datetime.now(timezone.utc) - timedelta(days=self.cfg.initial_lookback_days)).timestamp()*1000
         floor = int(floor)
@@ -197,7 +197,7 @@ class GmailMirror:
         try:
             fields = ('history(messages/id,messagesAdded/message/id,messagesDeleted/message/id,'
                 'labelsAdded/message/id,labelsRemoved/message/id),nextPageToken,historyId')
-            async for page in self.gmail.users.history.list.pages(user_id='me', start_history_id=start, max_results=500, fields=fields):
+            async for page in self.gmail.users.history.list.pages(start_history_id=start, max_results=500, fields=fields):
                 c,a,d = changes(page.get('history', []))
                 changed.update(c)
                 added.update(a)
