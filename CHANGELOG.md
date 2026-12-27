@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.1.4
+
+### Bug Fixes
+
+- Search and back up a Gmail mirror without contacting Google ([#5](https://github.com/AnswerDotAI/mailsync/pull/5)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.1.3
 
 ### New Features
