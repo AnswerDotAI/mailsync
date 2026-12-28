@@ -15,7 +15,6 @@ assert parsed["subject"] == "Hello" and parsed["body"].strip() == "Plain body"
 # - order: 1
 # - title: Local store and config
 
-from contextlib import closing
 from email import policy
 from email.parser import BytesParser
 from html.parser import HTMLParser
@@ -23,9 +22,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastcore.xdg import Config, xdg_cache_home, xdg_config_home
-from fastcore.xtras import atomic_save, mkdir_private, private_mode
+from fastlite import database
 
-import apsw, json, os
+import json, os
 
 __all__ = ['parse_email', 'config_dir', 'cache_dir', 'db_path', 'settings', 'Store']
 
@@ -116,9 +115,6 @@ def settings(
 
 
 SCHEMA = '''
-pragma journal_mode=wal;
-pragma synchronous=normal;
-pragma foreign_keys=on;
 create table if not exists state (key text primary key, value text not null);
 create table if not exists labels (id text primary key, name text not null, type text);
 create table if not exists messages (
@@ -139,41 +135,35 @@ create virtual table if not exists message_fts using fts5(
 '''
 
 
-def _open_private_db(path: Path) -> apsw.Connection:
-    mkdir_private(path.parent)
-    os.close(os.open(path, os.O_CREAT | os.O_RDWR, private_mode(path.parent)))
-    return apsw.Connection(str(path))
-
 
 class Store:
     "SQLite + FTS5 local mail mirror with private permissions (`fastcore.xtras.private_mode`) and context-manager lifecycle."
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser()
-        self.db = _open_private_db(self.path)
-        self.db.set_busy_timeout(5000)
-        list(self.db.execute(SCHEMA))
+        self.db = database(self.path, private=True, foreign_keys=True)
+        self.db.executescript(SCHEMA)
 
     def close(self) -> None: self.db.close()
 
     def state(self, key: str, default=None):
         "Read a string value from the `state` key-value table (`'history_id'`, `'sync_floor'`, `'selection'`)."
-        row = self.db.execute('select value from state where key=?', (key,)).fetchone()
-        return row[0] if row else default
+        r = self.db.t.state.get(key)
+        return r['value'] if r else default
 
     def set_state(self, key: str, value) -> None:
         "Upsert a key-value entry in the `state` table as `str(value)`."
-        self.db.execute('insert into state values (?,?) on conflict(key) do update set value=excluded.value', (key,str(value)))
+        self.db.t.state.upsert(dict(key=key, value=str(value)))
 
     def ids(self, floor: int = None) -> set[str]:
         "Return all cached message IDs, or only those with `internal_date` >= `floor` (epoch ms)."
-        sql,args = ('select id from messages', ()) if floor is None else ('select id from messages where internal_date>=?', (floor,))
-        return {r[0] for r in self.db.execute(sql, args)}
+        where, args = ('internal_date>=?', (floor,)) if floor is not None else (None, ())
+        return {r['id'] for r in self.db.t.messages.rows_where(where, args, select='id')}
 
     def _sync_ids(self, floor, changed):
         "Cached IDs and the subset at or above the sync floor. A history delta touches only changed IDs."
         sql = 'select id, internal_date>=? from messages'
         if changed is None: rows = self.db.execute(sql, (floor,))
-        else: rows = self.db.executemany(sql+' where id=?', ((floor,mid) for mid in changed))
+        else: rows = self.db.conn.executemany(sql+' where id=?', ((floor,mid) for mid in changed))
         cached = dict(rows)
         return cached.keys(), {mid for mid,managed in cached.items() if managed}
 
@@ -182,42 +172,38 @@ class Store:
         deleted = 0
         for mid in ids:
             self.db.execute('delete from message_fts where message_id=?', (mid,))
-            self.db.execute('delete from messages where id=?', (mid,))
-            deleted += self.db.changes()
+            self.db.t.messages.delete_where('id=?', [mid])
+            deleted += self.db.conn.changes()
         return deleted
 
     def labels(self, labels: list[dict]) -> None:
         "Upsert the Gmail label catalog (`id`, `name`, optional `type` dicts) and prune labels no longer returned by Gmail."
-        self.db.executemany('insert into labels values (?,?,?) on conflict(id) do update set name=excluded.name,type=excluded.type',
-            ((x['id'], x['name'], x.get('type')) for x in labels))
+        self.db.t.labels.upsert_all([dict(id=x['id'], name=x['name'], type=x.get('type')) for x in labels], pk='id')
         ids = [x['id'] for x in labels]
-        if ids:
-            slots = ','.join('?' for _ in ids)
-            self.db.execute(f'delete from labels where id not in ({slots})', ids)
+        if ids: self.db.t.labels.delete_where(f"id not in ({','.join('?' for _ in ids)})", ids)
 
     def put(self,
         message: dict, # Gmail API message dict containing `id`, `threadId`, `historyId`, `internalDate`, and raw `bytes` in `raw`
     ) -> None:
         "Insert or replace a message, its labels, decoded headers, and FTS5 search row."
-        parsed = parse_email(message['raw'])
-        vals = (message['id'], message['threadId'], int(message['historyId']), int(message['internalDate']), message.get('sizeEstimate'),
-            message.get('snippet'), parsed['subject'], parsed['sender'], parsed['recipients'], parsed['cc'], parsed['message_id'], parsed['body'], message['raw'])
-        self.db.execute('''insert into messages values (?,?,?,?,?,?,?,?,?,?,?,?,?) on conflict(id) do update set
-            thread_id=excluded.thread_id,history_id=excluded.history_id,internal_date=excluded.internal_date,size_estimate=excluded.size_estimate,
-            snippet=excluded.snippet,subject=excluded.subject,sender=excluded.sender,recipients=excluded.recipients,cc=excluded.cc,
-            message_id=excluded.message_id,body=excluded.body,raw=excluded.raw''', vals)
-        self.put_labels(message['id'], message.get('labelIds', []))
-        self.db.execute('delete from headers where message_id=?', (message['id'],))
-        self.db.executemany('insert into headers values (?,?,?,?)',
-            ((message['id'], i, k, v) for i,(k,v) in enumerate(parsed['headers'])))
-        self.db.execute('delete from message_fts where message_id=?', (message['id'],))
+        parsed, mid = parse_email(message['raw']), message['id']
+        self.db.t.messages.upsert(dict(
+            id=mid, thread_id=message['threadId'], history_id=int(message['historyId']),
+            internal_date=int(message['internalDate']), size_estimate=message.get('sizeEstimate'),
+            snippet=message.get('snippet'), subject=parsed['subject'], sender=parsed['sender'],
+            recipients=parsed['recipients'], cc=parsed['cc'], message_id=parsed['message_id'],
+            body=parsed['body'], raw=message['raw']))
+        self.put_labels(mid, message.get('labelIds', []))
+        self.db.t.headers.delete_where('message_id=?', [mid])
+        self.db.t.headers.insert_all([dict(message_id=mid, seq=i, name=k, value=v) for i,(k,v) in enumerate(parsed['headers'])])
+        self.db.execute('delete from message_fts where message_id=?', (mid,))
         self.db.execute('insert into message_fts values (?,?,?,?,?,?)',
-            (message['id'], parsed['subject'], parsed['sender'], parsed['recipients'], parsed['cc'], parsed['body']))
+            (mid, parsed['subject'], parsed['sender'], parsed['recipients'], parsed['cc'], parsed['body']))
 
     def put_labels(self, mid: str, label_ids: list[str]) -> None:
         "Replace only a cached message's canonical Gmail label rows."
-        self.db.execute('delete from message_labels where message_id=?', (mid,))
-        self.db.executemany('insert into message_labels values (?,?)', ((mid, x) for x in label_ids))
+        self.db.t.message_labels.delete_where('message_id=?', [mid])
+        self.db.t.message_labels.insert_all([dict(message_id=mid, label_id=x) for x in label_ids])
 
     def search(self, query: str, label: str = None, limit: int = 20) -> list[tuple]:
         "Search the local FTS5 index (optionally filtered by exact Gmail `label` name), returning ranked `(id, internal_date, sender, subject, labels_csv, snippet)` tuples."
@@ -233,10 +219,7 @@ class Store:
 
     def backup(self, path: str | Path) -> Path:
         "Write a consistent standalone private SQLite backup of the mirror database."
-        path = Path(path).expanduser()
-        with atomic_save(path, private=True) as f, closing(apsw.Connection(f.name)) as dest:
-            with dest.backup('main', self.db, 'main') as backup: backup.step()
-        return path
+        return self.db.backup(path, private=True)
 
     def __enter__(self): return self
     def __exit__(self, *args): self.close()

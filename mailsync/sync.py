@@ -159,7 +159,7 @@ class GmailMirror:
     async def _store(self, ids, format, include, exclude, floor=None):
         kept = set()
         async for batch in self.messages(ids, format):
-            with self.store.db:
+            with self.store.db.conn:
                 for msg in batch:
                     if not keep(msg, include, exclude, floor): continue
                     kept.add(msg['id'])
@@ -173,7 +173,7 @@ class GmailMirror:
         raw,minimal = _fetch_ids(current, local, managed, added)
         kept = await self._store(raw, 'raw', include, exclude, floor)
         kept |= await self._store(minimal, 'minimal', include, exclude)
-        with self.store.db:
+        with self.store.db.conn:
             self.store.labels(labels)
             n_removed = self.store.delete(managed-kept)
             if changed is None: self.store.set_state('sync_floor', floor)
