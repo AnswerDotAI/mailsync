@@ -70,7 +70,7 @@ def status():
     cfg = settings()
     path = db_path(cfg.account)
     with Store(path) as store:
-        count = store.db.execute('select count(*) from messages').fetchone()[0]
+        count = store.db.t.messages.count
         print(f'Account: {cfg.account}\nMessages: {count}\nHistory ID: {store.state("history_id", "not synced")}\nDatabase: {path}')
 
 
