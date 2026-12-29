@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.1.5
+
+### New Features
+
+- Use fastlite.database in Store ([#6](https://github.com/AnswerDotAI/mailsync/pull/6)), thanks to [@KeremTurgutlu](https://github.com/KeremTurgutlu)
+
+
 ## 0.1.4
 
 ### Bug Fixes
