@@ -140,7 +140,7 @@ class Store:
     "SQLite + FTS5 local mail mirror with private permissions (`fastcore.xtras.private_mode`) and context-manager lifecycle."
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser()
-        self.db = database(self.path, private=True, foreign_keys=True)
+        self.db = database(self.path, private=True)
         self.db.executescript(SCHEMA)
 
     def close(self) -> None: self.db.close()
