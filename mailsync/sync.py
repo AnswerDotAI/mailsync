@@ -15,7 +15,7 @@ from fasttransport.errors import APIError
 from .core import Store, db_path
 
 import asyncio, hashlib, json
-from contextlib import suppress
+from contextlib import closing, suppress
 
 __all__ = ['HistoryExpired', 'selected', 'keep', 'changes', 'GmailMirror', 'sync_once', 'follow']
 
@@ -231,11 +231,9 @@ async def sync_once(
     progress_seconds: int = 10, # Interval in seconds between `progress` callbacks (`0` disables periodic updates)
 ) -> tuple[int, int]:           # `(updated_count, removed_count)`
     "Connect to Gmail, run one full or incremental sync pass, and close the store."
-    mirror = GmailMirror(cfg, progress=progress, progress_seconds=progress_seconds)
-    try:
+    with closing(GmailMirror(cfg, progress=progress, progress_seconds=progress_seconds)) as mirror:
         await mirror.connect()
         return await mirror.sync()
-    finally: mirror.close()
 
 
 async def follow(
@@ -244,11 +242,9 @@ async def follow(
     progress_seconds: int = 10, # Interval in seconds between `progress` callbacks (`0` disables periodic updates)
 ) -> None:
     "Connect to Gmail and continuously sync every `cfg.poll_seconds` until cancelled."
-    mirror = GmailMirror(cfg, progress=progress, progress_seconds=progress_seconds)
-    try:
+    with closing(GmailMirror(cfg, progress=progress, progress_seconds=progress_seconds)) as mirror:
         await mirror.connect()
         while True:
             changed,removed = await mirror.sync()
             print(f'Synced {cfg.account}: {changed} updated, {removed} removed')
             await asyncio.sleep(cfg.poll_seconds)
-    finally: mirror.close()
