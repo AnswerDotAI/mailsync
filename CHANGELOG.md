@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.1.6
+
+### Breaking Changes
+
+- Open GmailMirror with an asynchronous context manager ([#7](https://github.com/AnswerDotAI/mailsync/pull/7)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.1.5
 
 ### New Features
