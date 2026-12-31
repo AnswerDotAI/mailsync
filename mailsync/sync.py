@@ -5,7 +5,7 @@
 # - order: 2
 # - title: Gmail sync engine
 
-from fastcore.utils import b64url_decode, chunked
+from fastcore.utils import b64url_decode, chunked, store_attr
 from datetime import datetime, timedelta, timezone
 
 from fastgws import GWSApi
@@ -15,7 +15,7 @@ from fasttransport.errors import APIError
 from .core import Store, db_path
 
 import asyncio, hashlib, json
-from contextlib import closing, suppress
+from contextlib import asynccontextmanager, suppress
 
 __all__ = ['HistoryExpired', 'selected', 'keep', 'changes', 'GmailMirror', 'sync_once', 'follow']
 
@@ -90,24 +90,24 @@ def _message(value, format):
 
 
 class GmailMirror:
-    "Stateful async Gmail client + `Store` coordinator for reconciliation and incremental history sync."
-    def __init__(self,
+    "Sync Gmail into a local store. Use `async with GmailMirror.open(cfg) as mirror:` for a connected mirror."
+    def __init__(self, cfg, gmail, store, batch_size, progress, progress_seconds): store_attr()
+
+    @classmethod
+    @asynccontextmanager
+    async def open(cls,
         cfg,                        # Loaded `mailsync.core.settings` config
         batch_size: int = 50,       # Gmail batch-get chunk size
         progress = None,            # Optional `progress(done, total)` callback
         progress_seconds: int = 10, # Seconds between progress updates (`0` disables periodic timer)
     ):
+        "Authenticate with Gmail, then open the account's store for the duration of the block."
         if batch_size < 1: raise ValueError('batch_size must be positive')
         if progress_seconds < 0: raise ValueError('progress_seconds must be non-negative')
-        self.cfg,self.batch_size,self.progress,self.progress_seconds = cfg,batch_size,progress,progress_seconds
-        self.store = Store(db_path(cfg.account))
-
-    async def connect(self) -> 'GmailMirror':
-        "Load OAuth credentials and initialize `self.gmail`."
-        token_path = self.cfg.get('token_path')
-        creds = await oauth_creds(token_path=token_path) if token_path else await oauth_creds(account=self.cfg.account)
-        self.gmail = GWSApi('gmail', version='v1', creds=creds, defaults={'userId':'me'})
-        return self
+        token_path = cfg.get('token_path')
+        creds = await oauth_creds(token_path=token_path) if token_path else await oauth_creds(account=cfg.account)
+        gmail = GWSApi('gmail', version='v1', creds=creds, defaults={'userId':'me'})
+        with Store(db_path(cfg.account)) as store: yield cls(cfg, gmail, store, batch_size, progress, progress_seconds)
 
     async def labels(self) -> tuple[list[dict], set[str], set[str]]:
         "Fetch Gmail labels and resolve configured include/exclude names into canonical label ID sets."
@@ -222,8 +222,6 @@ class GmailMirror:
         try: return await self.incremental()
         except HistoryExpired: return await self.reconcile_catchup()
 
-    def close(self) -> None: self.store.close()
-
 
 async def sync_once(
     cfg,                        # Loaded `mailsync.core.settings` config
@@ -231,9 +229,7 @@ async def sync_once(
     progress_seconds: int = 10, # Interval in seconds between `progress` callbacks (`0` disables periodic updates)
 ) -> tuple[int, int]:           # `(updated_count, removed_count)`
     "Connect to Gmail, run one full or incremental sync pass, and close the store."
-    with closing(GmailMirror(cfg, progress=progress, progress_seconds=progress_seconds)) as mirror:
-        await mirror.connect()
-        return await mirror.sync()
+    async with GmailMirror.open(cfg, progress=progress, progress_seconds=progress_seconds) as mirror: return await mirror.sync()
 
 
 async def follow(
@@ -242,8 +238,7 @@ async def follow(
     progress_seconds: int = 10, # Interval in seconds between `progress` callbacks (`0` disables periodic updates)
 ) -> None:
     "Connect to Gmail and continuously sync every `cfg.poll_seconds` until cancelled."
-    with closing(GmailMirror(cfg, progress=progress, progress_seconds=progress_seconds)) as mirror:
-        await mirror.connect()
+    async with GmailMirror.open(cfg, progress=progress, progress_seconds=progress_seconds) as mirror:
         while True:
             changed,removed = await mirror.sync()
             print(f'Synced {cfg.account}: {changed} updated, {removed} removed')
